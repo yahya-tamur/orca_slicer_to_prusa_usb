@@ -80,5 +80,9 @@
     "error_refused": "The printer refused {file}: {detail}",
     "error_upload": "Upload failed (HTTP {status}): {detail}",
     "error_printer_busy": "The printer can't start a print now. It's printing or not ready.",
-    "error_start": "Starting failed (HTTP {status}): {detail}"
+    "error_start": "Starting failed (HTTP {status}): {detail}",
+
+    "open_with_name": "USB / PrusaLink export",
+    "open_with_type": "Prusa binary G-code",
+    "open_with_failed": "The USB export helper that Orca started isn't answering. Run \"USB bgcode helper\" in Orca's Plugins dialog to restart it, then try again."
 }

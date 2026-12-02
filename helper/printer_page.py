@@ -44,6 +44,18 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 log = logging.getLogger("usb_print_host")
 
 
+class ExclusiveServer(ThreadingHTTPServer):
+    """A server whose port no other process can also take. Python's servers set SO_REUSEADDR, which on
+    Windows lets a second process bind a port that's already listening; the helper relies on a busy
+    port meaning another helper is running."""
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def load_config():
     """The plugin's settings ("printer_preset", "printer", "camera", "ffmpeg", ...) from Orca's
     orca_plugins/config.json, where Orca keeps them as the cap_config of the plugin's helper
@@ -304,7 +316,7 @@ def serve(port, printer, config):
     Proxy.printer = staticmethod(printer)
     shared = str(config.get("share_to_local_network", "")).lower() in ("true", "1", "yes", "on")
     try:
-        server = ThreadingHTTPServer(("0.0.0.0" if shared else "127.0.0.1", port), Proxy)
+        server = ExclusiveServer(("0.0.0.0" if shared else "127.0.0.1", port), Proxy)
     except OSError as e:
         log.warning("printer page: port %d is busy (%s)", port, e)
         return

@@ -11,6 +11,14 @@ the PC's disk except a short log in %LOCALAPPDATA%\\OrcaUsbBgcode.
 
 Started by the "USB bgcode export" Orca plugin; exits when the Orca process given by --orca-pid
 (or the ORCA_USB_HELPER_PID environment variable) ends. Only one instance runs at a time (the port is the lock).
+
+    pythonw usb_print_host.py FILE...       (Explorer's "Open with" on a .bgcode file)
+
+shows the same window for files already on disk, as if Orca had just sent them. The files are only
+read, never moved or deleted. If a helper is already running (Orca is open), the files are handed to
+it over its port; otherwise this instance serves them itself and exits once its window is closed (or
+stays as Orca's helper, if Orca is running by then). Each start registers this command under
+"Open with" for .bgcode files (current user only, see register_open_with).
 """
 import argparse
 import ctypes
@@ -29,7 +37,7 @@ import time
 import tkinter as tk
 import urllib.parse
 from ctypes import wintypes
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from tkinter import ttk
 
 import printer_page
@@ -46,6 +54,7 @@ log = logging.getLogger("usb_print_host")
 # Every text the window shows comes from dialogs.json next to this file, so it can be reworded or
 # translated there. A missing or broken file leaves the keys showing as [key] (and is logged).
 DIALOGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dialogs.json")
+ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")  # drawn by make_icon.py
 try:
     with open(DIALOGS_FILE, encoding="utf-8") as fh:
         DIALOGS = json.load(fh)
@@ -586,15 +595,17 @@ class Window:
             log.warning("couldn't put the window above Orca: %s", e)
 
     def center_on_orca(self):
-        """Move the window to the middle of Orca's main window, so it opens on Orca's monitor."""
-        if not self.orca_pid:
-            return
+        """Move the window to the middle of Orca's main window, so it opens on Orca's monitor; to the
+        middle of the main screen without Orca (Open with)."""
         try:
-            orca = main_window_of(self.orca_pid)
-            if not orca or user32.IsIconic(orca):
-                return  # minimized Orca reports an off-screen position
+            orca = main_window_of(self.orca_pid) if self.orca_pid else None
             o, w = wintypes.RECT(), wintypes.RECT()
-            user32.GetWindowRect(orca, ctypes.byref(o))
+            if orca and not user32.IsIconic(orca):  # minimized Orca reports an off-screen position
+                user32.GetWindowRect(orca, ctypes.byref(o))
+            elif not self.orca_pid:
+                o.right, o.bottom = self.top.winfo_screenwidth(), self.top.winfo_screenheight()
+            else:
+                return
             self.top.update_idletasks()
             user32.GetWindowRect(int(self.top.wm_frame(), 16), ctypes.byref(w))  # with the title bar
             x = o.left + (o.right - o.left - (w.right - w.left)) // 2
@@ -676,13 +687,17 @@ class Worker(threading.Thread):
         self.via_link = threading.Event()  # "Send via PrusaLink" clicked while waiting for a drive
         self.picked = queue.Queue()
         self.batch = []  # accepted uploads (named, data attached) not yet finished
+        self.idle = True  # waiting for the next upload (no batch in progress)
+        self.handled = 0  # batches started
 
     def call(self, fn, *a, **kw):
         self.ui.put(lambda: fn(*a, **kw))
 
     def run(self):
         while True:
+            self.idle = True
             job = self.jobs.get()
+            self.idle, self.handled = False, self.handled + 1
             self.batch = []
             self.cancel.clear()
             try:
@@ -1195,6 +1210,178 @@ class Handler(BaseHTTPRequestHandler):
         self._json(201, {"done": True, "files": {"local": {"name": safe_name(filename, data[:4] == BGCODE_MAGIC)[0], "origin": "local"}}})
 
 
+# ------------------------------------------------------------------ Open with
+OPEN_WITH_PROGID = "OrcaUsbBgcode.Send"
+
+
+def gui_python():
+    """pythonw.exe of this Python (no console window), even when this runs under python.exe."""
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "python.exe":
+        windowless = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.isfile(windowless):
+            return windowless
+    return exe
+
+
+LAUNCHER_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "open_with_launcher.cs")
+LAUNCHER_EXE = os.path.join(LOG_DIR, "UsbPrusaLinkExport.exe")
+CSC = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
+
+
+def build_launcher():
+    """The Open with launcher (open_with_launcher.cs), compiled into LAUNCHER_EXE when missing or older
+    than its source, with launcher.txt next to it naming pythonw.exe and this script. Returns its path,
+    or None if it can't be built (then pythonw.exe is registered directly)."""
+    try:
+        inputs = [LAUNCHER_SOURCE] + ([ICON_FILE] if os.path.isfile(ICON_FILE) else [])
+        if not os.path.isfile(LAUNCHER_EXE) or os.path.getmtime(LAUNCHER_EXE) < max(map(os.path.getmtime, inputs)):
+            icon = ["/win32icon:" + ICON_FILE] if os.path.isfile(ICON_FILE) else []
+            result = subprocess.run([CSC, "/nologo", "/target:winexe", "/optimize", "/out:" + LAUNCHER_EXE,
+                                     "/reference:System.Windows.Forms.dll"] + icon + [LAUNCHER_SOURCE],
+                                    capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=120)
+            if result.returncode != 0:
+                log.warning("couldn't build the Open with launcher: %s", (result.stdout + result.stderr).strip())
+                return None
+            log.info("built %s", LAUNCHER_EXE)
+        cfg = os.path.join(LOG_DIR, "launcher.txt")
+        text = f"{gui_python()}\n{os.path.abspath(__file__)}\n"
+        try:
+            with open(cfg, encoding="utf-8") as f:
+                current = f.read()
+        except OSError:
+            current = None
+        if current != text:
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(text)
+        return LAUNCHER_EXE
+    except Exception as e:
+        log.warning("couldn't build the Open with launcher: %s", e)
+        return None
+
+
+def register_open_with():
+    """Offer this helper in Explorer's "Open with" for .bgcode files, for the current user
+    (HKCU\\Software\\Classes; no admin rights, the default app for .bgcode isn't changed). Rewritten
+    only when something differs, e.g. after the repository or Python moved. Windows' app picker lists
+    apps by executable, so the entry runs its own small launcher (build_launcher). To remove it:
+    delete HKCU\\Software\\Classes\\OrcaUsbBgcode.Send, HKCU\\Software\\Classes\\Applications\\
+    UsbPrusaLinkExport.exe and the OrcaUsbBgcode.Send value under HKCU\\Software\\Classes\\.bgcode\\OpenWithProgids."""
+    import winreg
+    name = t("open_with_name")
+    launcher = build_launcher()
+    if launcher:
+        command, icon = f'"{launcher}" "%1"', f'"{launcher}",0'
+    else:
+        command, icon = f'"{gui_python()}" "{os.path.abspath(__file__)}" "%1"', f'"{gui_python()}",0'
+    base = rf"Software\Classes\{OPEN_WITH_PROGID}"
+    wanted = [  # (key, value name, value)
+        (base, "", t("open_with_type")),
+        (base, "FriendlyTypeName", t("open_with_type")),
+        (rf"{base}\DefaultIcon", "", icon),
+        (rf"{base}\Application", "ApplicationName", name),
+        (rf"{base}\shell", "", "open"),
+        (rf"{base}\shell\open", "", name),
+        (rf"{base}\shell\open", "FriendlyAppName", name),
+        (rf"{base}\shell\open\command", "", command),
+        (r"Software\Classes\.bgcode\OpenWithProgids", OPEN_WITH_PROGID, ""),
+    ]
+    if launcher:  # the app itself, as the picker knows it by its executable
+        app = rf"Software\Classes\Applications\{os.path.basename(launcher)}"
+        wanted += [
+            (app, "FriendlyAppName", name),
+            (rf"{app}\DefaultIcon", "", icon),
+            (rf"{app}\SupportedTypes", ".bgcode", ""),
+            (rf"{app}\shell\open", "FriendlyAppName", name),
+            (rf"{app}\shell\open\command", "", command),
+            (r"Software\Classes\.bgcode\OpenWithList\UsbPrusaLinkExport.exe", "", ""),
+        ]
+    changed = False
+    for key, value_name, value in wanted:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            try:
+                if winreg.QueryValueEx(k, value_name)[0] == value:
+                    continue
+            except OSError:
+                pass
+            winreg.SetValueEx(k, value_name, 0, winreg.REG_SZ, value)
+            changed = True
+    if changed:
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)  # SHCNE_ASSOCCHANGED
+        log.info("registered Open with for .bgcode: %s", command)
+
+
+def read_files(paths):
+    """[(name, data)] for the files given on the command line; the files themselves are left as they are."""
+    files = []
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                files.append((os.path.basename(path), f.read()))
+            log.info("open with: %s", path)
+        except OSError as e:
+            log.error("open with: can't read %s: %s", path, e)
+            ctypes.windll.user32.MessageBoxW(None, f"{path}\n\n{e}", t("window_title"), 0x10)
+    return files
+
+
+def hand_over(files, port):
+    """Give files to the helper already running on port, as an upload from Orca would. True if it took them."""
+    for name, data in files:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            conn.request("PUT", "/api/v1/files/usb/" + urllib.parse.quote(name), data,
+                         {"X-Api-Key": "open-with", "Content-Type": "application/octet-stream"})
+            status = conn.getresponse().status
+            conn.close()
+        except OSError as e:
+            log.error("open with: the running helper didn't answer: %s", e)
+            return False
+        if status not in (200, 201):
+            log.error("open with: the running helper refused %s (HTTP %s)", name, status)
+            return False
+    return True
+
+
+def orca_pid():
+    """pid of a running Orca Slicer, or None."""
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq orca-slicer.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=15).stdout
+        m = re.search(r'"orca-slicer\.exe","(\d+)"', out, re.IGNORECASE)
+        return int(m.group(1)) if m else None
+    except Exception as e:
+        log.warning("can't look for Orca: %s", e)
+        return None
+
+
+def quit_when_done(root, worker):
+    """Open with, no Orca: exit once the files are dealt with and the window is closed. If Orca has
+    started meanwhile, its own helper found the port taken and quit, so this one stays as Orca's helper."""
+    def check():
+        shown = win.top is not None and win.top.winfo_exists() and win.top.state() != "withdrawn"
+        if shown:
+            check.hidden_since = None
+        elif check.hidden_since is None:
+            check.hidden_since = time.time()
+        # A window closed with its title bar's X while asking something leaves the worker waiting:
+        # give up on it after 15 minutes.
+        stuck = check.hidden_since is not None and time.time() - check.hidden_since > 900
+        if worker.handled and not shown and ((worker.idle and jobs.empty()) or stuck):
+            pid = orca_pid()
+            if pid:
+                log.info("Orca (pid %s) is running: staying on as its helper", pid)
+                win.orca_pid = pid
+                watch_orca(pid, root)
+                return
+            log.info("open with: done; exiting")
+            root.quit()
+            return
+        root.after(1000, check)
+    check.hidden_since = None
+    root.after(1000, check)
+
+
 # ------------------------------------------------------------------ main
 def watch_orca(pid, root):
     handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
@@ -1217,26 +1404,50 @@ def main():
     ap.add_argument("--orca-pid", type=int)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--test-dir", help="write here instead of a USB drive and skip ejecting (testing)")
+    ap.add_argument("--no-register", action="store_true", help="don't add the Open with entry for .bgcode")
+    ap.add_argument("files", nargs="*", help="files to send, as from Orca (Explorer's Open with)")
     args = ap.parse_args()
     if not args.orca_pid and os.environ.get("ORCA_USB_HELPER_PID", "").isdigit():
         args.orca_pid = int(os.environ["ORCA_USB_HELPER_PID"])  # set by the Orca plugin
+    if not args.no_register:
+        try:
+            register_open_with()
+        except Exception as e:
+            log.warning("couldn't register Open with for .bgcode: %s", e)
+    files = read_files(args.files)
+    if args.files and not files:
+        return
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        server = printer_page.ExclusiveServer(("127.0.0.1", args.port), Handler)
     except OSError:
+        if files:  # Open with while a helper runs: it shows the files in its window
+            if not hand_over(files, args.port):
+                ctypes.windll.user32.MessageBoxW(None, t("open_with_failed"), t("window_title"), 0x10)
+            return
         log.info("port %s busy; another helper is already running", args.port)
         return
-    log.info("listening on 127.0.0.1:%s (orca pid %s)", args.port, args.orca_pid)
+    standalone = bool(files) and not args.orca_pid
+    log.info("listening on 127.0.0.1:%s (orca pid %s%s)", args.port, args.orca_pid, ", open with" if standalone else "")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     # The printer's PrusaLink page with the camera, for Orca's Device tab (printer_page.py).
     threading.Thread(target=printer_page.serve, args=(printer_page.DEFAULT_PORT, prusalink_settings,
                                                        printer_page.load_config()), daemon=True).start()
 
+    # Its own taskbar identity (not grouped with other Python windows), so the taskbar shows its icon.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OrcaUsbBgcode.Helper")
     root = tk.Tk()
+    try:
+        root.iconbitmap(default=ICON_FILE)  # every window of the helper, instead of Tk's quill
+    except tk.TclError as e:
+        log.warning("can't use %s: %s", ICON_FILE, e)
     root.withdraw()
     win = Window(root, args.orca_pid)
     jobs = queue.Queue()
     ui = queue.Queue()
-    Worker(jobs, ui, args.test_dir).start()
+    worker = Worker(jobs, ui, args.test_dir)
+    worker.start()
+    for name, data in files:
+        jobs.put(Job(name, data, False))
 
     def pump():
         while True:
@@ -1248,6 +1459,8 @@ def main():
     pump()
     if args.orca_pid:
         watch_orca(args.orca_pid, root)
+    elif standalone:
+        quit_when_done(root, worker)
     root.mainloop()
     server.shutdown()
     printer_page.stop()
