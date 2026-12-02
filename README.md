@@ -1,6 +1,4 @@
-<img src="assets/icon.png" alt="" width="96" align="right">
-
-# Orca Slicer → Prusa binary G-code and USB
+# <img src="assets/icon.png" alt="" height="40"> Orca Slicer → Prusa binary G-code and USB
 
 An Orca Slicer plugin for Prusa printers (made for the CORE One) on Windows. It gives Orca what PrusaSlicer has for these printers:
 
